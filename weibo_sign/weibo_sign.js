@@ -5,7 +5,7 @@
 微博超话签到脚本1
 作者：fengyuan2333
 github:https://github.com/fengyuan2333
-更新时间: 2025/03/09
+更新时间: 2026/12/25
 更新说明：
 1、增加了并发处理，大大提升效率。
 
@@ -173,7 +173,7 @@ var barkKey = ''; //Bark APP 通知推送Key
 
 var barkServer = ''; //Bark APP 通知服务端地址(默认官方)
 
-var barkEnabled = false; //Bark 通知开关: 开启后才推送Bark(也可由Loon插件开关 wb_bark / 环境变量 BARK_PUSH 开启)
+var barkEnabled = true; //Bark 通知开关: 配置了BarkKey即推送(默认开启); Loon插件开关 wb_bark=false 可关闭
 
 var retry=5;//失败时重试次数;
 var retry_time=1000//重试间隔,单位:ms;
@@ -290,6 +290,7 @@ var $nobyda = nobyda();
     barkKey = barkKey || process.env.BARK_PUSH;
     barkServer = barkServer || process.env.BARK_SERVER;
   }
+  console.log('Bark 通知: ' + (barkEnabled ? '已开启' : '已关闭') + ', Bark Key: ' + (barkKey ? '已配置' : '未配置'));
 
 
 
@@ -1003,20 +1004,48 @@ function nobyda() {
     }
   })()
   let barkQueue = []
-  // Bark 推送: 开启 barkEnabled 且配置了 barkKey 后, 所有环境(含 Node)都会额外发送 Bark 通知
-  // barkServer 填服务端地址即可(如 https://api.day.app 或自建 https://bark.example.com), 不要带 /push
+  // Bark 推送: 开启 barkEnabled 且配置了 Bark Key 后, 所有环境(含 Node)都会额外发送 Bark 通知
+  // barkKey 支持纯 device_key(如 ida8qr9...) 或完整推送链接(如 https://api.day.app/ida8qr9.../)
+  // barkServer 可填服务端地址(如 https://api.day.app 或自建服务), 留空则使用官方地址
+  const resolveBarkTarget = () => {
+    let key = String(barkKey || '').trim()
+    let server = String(barkServer || 'https://api.day.app').trim()
+    const urlMatch = (url) => String(url).match(/^(https?:\/\/[^\/?#]+)(?:\/([^\/?#]+))?/i)
+    if (/^https?:\/\//i.test(key)) {
+      const m = urlMatch(key)
+      if (m) {
+        server = m[1]
+        key = m[2] || ''
+      }
+    }
+    if (/^https?:\/\//i.test(server)) {
+      const m = urlMatch(server)
+      if (m) {
+        if (!key && m[2] && m[2].toLowerCase() !== 'push') key = m[2]
+        server = m[1]
+      }
+    }
+    return { server: server.replace(/\/+$/, ''), key: key.replace(/^\/+|\/+$/g, '') }
+  }
   const barkPush = (title, subtitle, message) => {
-    if (!barkEnabled || !barkKey) return
-    const server = String(barkServer || 'https://api.day.app').replace(/\/+$/, '')
+    if (!barkEnabled) {
+      log('Bark 通知未开启，跳过 Bark 推送')
+      return
+    }
+    const target = resolveBarkTarget()
+    if (!target.key) {
+      log('Bark 通知已开启但未配置有效的 Bark Key，跳过 Bark 推送')
+      return
+    }
     const payload = {
-      device_key: barkKey,
+      device_key: target.key,
       title: subtitle ? `${title} ${subtitle}` : String(title || ''),
       body: String(message || title || ''),
       group: '微博超话签到'
     }
     const task = new Promise(resolve => {
       post({
-        url: server + '/push',
+        url: target.server + '/push',
         headers: { 'Content-Type': 'application/json; charset=utf-8' },
         body: JSON.stringify(payload),
         timeout: 10000
@@ -1027,6 +1056,8 @@ function nobyda() {
           log('Bark 推送失败: HTTP ' + response.statusCode + ' ' + String(body || '').slice(0, 200))
         } else if (body && String(body).indexOf('"code":200') === -1) {
           log('Bark 推送异常: ' + String(body).slice(0, 200))
+        } else {
+          log('Bark 推送成功')
         }
         resolve()
       })
