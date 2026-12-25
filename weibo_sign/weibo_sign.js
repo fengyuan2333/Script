@@ -2,7 +2,7 @@
 
 
 
-微博超话签到脚本
+微博超话签到脚本1
 作者：fengyuan2333
 github:https://github.com/fengyuan2333
 更新时间: 2025/03/09
@@ -45,9 +45,14 @@ let totalRequests = 0;
 
 var cache = {
   firstPageTopics: [],
-  pageIndexLinks: [],
+  sinceIds: [],
   lastUpdateTime: null
 };
+
+var pageFetchConcurrency = 3; // 分页并发数(限制并发避免请求过频被屏蔽)
+var pageFetchDelay = 200; // 分页并发请求间隔, 单位ms
+var cacheTTL = 72 * 60 * 60 * 1000; // 超话列表缓存有效期, 单位ms
+var maxSignRounds = 3; // 签到复查最大轮数
 
 
 
@@ -56,15 +61,26 @@ function saveCache() {
   $nobyda.write(JSON.stringify(cache), 'WeiboTopicsCache');
 }
 
-// 从本地存储读取缓存
+// 从本地存储读取缓存(校验格式与有效期, 旧格式或过期自动失效)
 function loadCache() {
   const cacheStr = $nobyda.read('WeiboTopicsCache');
+  let valid = false;
   if (cacheStr) {
     try {
-      cache = JSON.parse(cacheStr);
+      const parsed = JSON.parse(cacheStr);
+      if (parsed && Array.isArray(parsed.firstPageTopics) && Array.isArray(parsed.sinceIds)
+        && parsed.lastUpdateTime && (Date.now() - parsed.lastUpdateTime) < cacheTTL) {
+        cache = parsed;
+        valid = true;
+      } else {
+        console.log('缓存格式过旧或已过期，将重新获取数据');
+      }
     } catch (e) {
       console.log('缓存解析失败，将重新获取数据');
     }
+  }
+  if (!valid) {
+    cache = { firstPageTopics: [], sinceIds: [], lastUpdateTime: null };
   }
 }
 
@@ -83,13 +99,42 @@ function extractTopicTitles(topics) {
   }));
 }
 
-// 使用缓存的索引链接并发获取超话列表
-async function getTopicsWithCache() {
-  const promises = cache.pageIndexLinks.map(link => 
-    get_topics(link, headers1)
+// 拼接分页请求链接(since_id为JSON字符串, 需URL编码; 空游标表示第一页)
+function buildTopicLink(paramsStr, sinceId) {
+  return sinceId ? paramsStr + '&since_id=' + encodeURIComponent(sinceId) : paramsStr;
+}
+
+// 并发池: 限制同时进行的任务数量, 结果按任务顺序返回
+async function runWithConcurrency(tasks, limit, interval = 0) {
+  const results = new Array(tasks.length);
+  let next = 0;
+  async function worker() {
+    while (next < tasks.length) {
+      const i = next++;
+      results[i] = await tasks[i]();
+      if (interval > 0 && next < tasks.length) {
+        await new Promise(resolve => setTimeout(resolve, interval));
+      }
+    }
+  }
+  const workers = [];
+  for (let i = 0; i < Math.min(limit, tasks.length); i++) {
+    workers.push(worker());
+  }
+  await Promise.all(workers);
+  return results;
+}
+
+// 使用缓存的分页游标并发获取超话列表, 任一分页失败返回null(由调用方回退逐页重拉)
+async function getTopicsWithCache(paramsStr) {
+  const tasks = cache.sinceIds.map(sinceId => () =>
+    get_topics(buildTopicLink(paramsStr, sinceId), headers1)
   );
-  const results = await Promise.all(promises);
-  return results.reduce((acc, curr) => 
+  const results = await runWithConcurrency(tasks, pageFetchConcurrency, pageFetchDelay);
+  for (const result of results) {
+    if (!result || result.msg !== '获取成功') return null;
+  }
+  return results.reduce((acc, curr) =>
     acc.concat(curr.topic), []
   );
 }
@@ -128,9 +173,58 @@ var barkKey = ''; //Bark APP 通知推送Key
 
 var barkServer = ''; //Bark APP 通知服务端地址(默认官方)
 
+var barkEnabled = false; //Bark 通知开关: 开启后才推送Bark(也可由Loon插件开关 wb_bark / 环境变量 BARK_PUSH 开启)
+
 var retry=5;//失败时重试次数;
 var retry_time=1000//重试间隔,单位:ms;
 var sign_time=100//超话签到间隔,单位ms;
+
+// 解析Loon插件传入的Bark参数($argument可能是插件对象或字符串), 合并到脚本配置
+function applyBarkConfig() {
+  var arg = (typeof $argument === 'undefined' || $argument === null) ? null : $argument;
+  if (typeof arg === 'string') {
+    var text = arg.trim();
+    if (text) {
+      try {
+        var parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object') arg = parsed;
+      } catch (e) {}
+    }
+    if (typeof arg === 'string') {
+      var lower = arg.trim().toLowerCase();
+      if (lower === 'true' || lower === '1' || lower === 'on') { barkEnabled = true; return; }
+      if (lower === 'false' || lower === '0' || lower === 'off') { barkEnabled = false; return; }
+      // 兼容 "wb_bark=true&wb_bark_key=xxx&wb_bark_server=xxx" 形式
+      arg.split(/[&,;]/).forEach(function (pair) {
+        var idx = pair.indexOf('=');
+        if (idx > 0) assignBarkParam(pair.slice(0, idx).trim(), pair.slice(idx + 1).trim());
+      });
+      return;
+    }
+  }
+  if (arg && typeof arg === 'object') {
+    Object.keys(arg).forEach(function (key) {
+      assignBarkParam(key, arg[key]);
+    });
+  }
+}
+
+function assignBarkParam(key, value) {
+  if (value === undefined || value === null) return;
+  if (key === 'wb_bark' || key === 'bark' || key === 'bark_enabled' || key === 'barkEnabled' || key === 'enabled') {
+    if (typeof value === 'boolean') {
+      barkEnabled = value;
+    } else {
+      var s = String(value).trim().toLowerCase();
+      barkEnabled = s === 'true' || s === '1' || s === 'on' || s === 'yes';
+    }
+  } else if (key === 'wb_bark_key' || key === 'bark_key' || key === 'barkKey') {
+    if (String(value) !== '') barkKey = String(value);
+  } else if (key === 'wb_bark_server' || key === 'bark_server' || key === 'barkServer') {
+    if (String(value) !== '') barkServer = String(value);
+  }
+}
+
 /*********************
 QuantumultX 远程脚本配置:
 **********************
@@ -185,11 +279,14 @@ var $nobyda = nobyda();
 (async () => {
 
 
-    cookie = cookie || $nobyda.read("CookieWeiBo")
+    // 优先使用Loon自动捕获并写入存储的最新Cookie, 其次使用脚本内变量/环境变量
+  cookie = $nobyda.read("CookieWeiBo") || cookie
   LogDetails = $nobyda.read("WeiBo_LogDetails") === "true" ? true : LogDetails
+  applyBarkConfig()
   if (typeof process !== 'undefined' && typeof process.env !== 'undefined') {
     cookie = cookie || process.env.WEIBO_COOKIE;
     LogDetails = LogDetails || process.env.WEIBO_DEBUG;
+    barkEnabled = barkEnabled || !!process.env.BARK_PUSH;
     barkKey = barkKey || process.env.BARK_PUSH;
     barkServer = barkServer || process.env.BARK_SERVER;
   }
@@ -240,72 +337,84 @@ if (username_return['issuccess']==true){
 
 // jsonParams['json']['count']='100';
 jsonParams['json']['page']='1';
-
+delete jsonParams['json']['since_id'];
 headers1['Authorization']=generate_authorization(jsonParams['json']);
-jsonParams['json']['since_id']='';
 var jsonParams2=ParamsJsonUpdate(jsonParams);
 
-
+var signRound = 0;
 while(isskip==false){
+                signRound++;
+                if (signRound > maxSignRounds) {
+                    console.log('签到复查已达最大轮数' + maxSignRounds + '轮，结束本次签到');
+                    break;
+                }
                 var output = "";
-                var page = 0;
-                var since_id11 = '123';
+                var page = 1;
                 var topics_count = [];
-                
+
                 // 加载缓存
                 loadCache();
-                
+
                 // 获取第一页数据
                 const firstPageTopics = await get_topics(jsonParams2['str'], headers1);
-                
+
                 // 检查是否获取成功
                 if (!firstPageTopics || !firstPageTopics.topic || firstPageTopics.msg=='获取失败') {
-                    console.log('获取超话列表失败，跳过后续处理');
-                    $nobyda.notify("获取超话列表失败，跳过后续处理", `@${username}`);
+                    console.log('获取超话列表失败，跳过后续处理' + (firstPageTopics && firstPageTopics.errmsg ? '：' + firstPageTopics.errmsg : ''));
+                    $nobyda.notify("获取超话列表失败，跳过后续处理", `@${username}`, firstPageTopics && firstPageTopics.errmsg ? firstPageTopics.errmsg : '');
                     return;
                 }
-                
+
                 // 提取纯标题信息用于比对
                 const firstPageTitles = extractTopicTitles(firstPageTopics.topic);
-                
-                const cachedTitles = cache.firstPageTopics.length > 0 ? 
+
+                const cachedTitles = cache.firstPageTopics.length > 0 ?
                   extractTopicTitles(cache.firstPageTopics) : [];
 
                 // 检查缓存是否有效
+                let fromCache = false;
                 if (cachedTitles.length > 0 && compareTopicLists(firstPageTitles, cachedTitles)) {
-                  console.log('使用缓存的索引链接并发获取超话列表...');
+                  console.log('使用缓存的分页游标并发获取超话列表...');
                   totalRequests++;
-
-                  topics_count = await getTopicsWithCache();
-                } else {
-                  console.log('缓存无效，重新获取所有超话列表...');
+                  const cachedTopics = await getTopicsWithCache(jsonParams2['str']);
+                  if (cachedTopics !== null) {
+                    topics_count = cachedTopics;
+                    fromCache = true;
+                  } else {
+                    console.log('缓存分页请求失败，回退为逐页重新获取...');
+                  }
+                }
+                if (!fromCache) {
+                  console.log('重新获取所有超话列表...');
                   totalRequests++;
                   // 保存第一页数据用于后续比对
                   cache.firstPageTopics = firstPageTopics.topic;
-                  cache.pageIndexLinks = [];
-                  
-                  // 原有的逐页获取逻辑
+                  cache.sinceIds = [''];
+                  topics_count = firstPageTopics.topic ? [...firstPageTopics.topic] : [];
+                  var since_id11 = firstPageTopics['since_id'];
+                  var crawlComplete = true;
+                  // 从第一页返回的真实游标开始逐页获取
                   while (since_id11 != '') {
                     page++;
                     console.log('正在请求第'+page+'页');
-                    var ii = 0;
-                    var topics = '';
-                    
-                    const currentLink = jsonParams2['str'] + '&since_id=' + since_id11;
-                    cache.pageIndexLinks.push(currentLink);
-                    
-                    topics = await get_topics(currentLink, headers1);
+                    const currentLink = buildTopicLink(jsonParams2['str'], since_id11);
+                    const topics = await get_topics(currentLink, headers1);
                     if (topics['msg'] == '获取失败') {
-                      console.log('第'+page+'页获取失败');
+                      console.log('第'+page+'页获取失败' + (topics.errmsg ? '：' + topics.errmsg : ''));
+                      crawlComplete = false;
                       break;
                     }
-                    
+                    cache.sinceIds.push(since_id11);
                     topics_count = [...topics_count, ...topics['topic']];
                     since_id11 = topics['since_id'];
+                    if (since_id11 != '') await new Promise(resolve => setTimeout(resolve, pageFetchDelay));
                   }
-                  
-                  // 保存缓存
-                  cache.lastUpdateTime = new Date().getTime();
+                  // 抓取完整才保存缓存, 否则清空避免下次误用半截数据
+                  if (crawlComplete) {
+                    cache.lastUpdateTime = new Date().getTime();
+                  } else {
+                    cache = { firstPageTopics: [], sinceIds: [], lastUpdateTime: null };
+                  }
                   saveCache();
                 }
                 
@@ -355,8 +464,7 @@ console.log(message_to_push);
     }catch(error){
     console.log('出错,等待10秒后进行第'+loperror+1+'次重试');
     console.log(error);
-    $nobyda.sleep(10000);
-    // await new Promise(r => setTimeout(r, 60000));
+    await $nobyda.wait(10000);
     console.log('10秒等待完成');
     loperror++;
     }
@@ -407,7 +515,8 @@ if(username_return['issuccess']){
   } else {
     $nobyda.notify("微博超话签到", "", "签到终止, 未获取Cookie");
   }
-})().finally(() => {
+})().finally(async () => {
+  await $nobyda.waitBark();
   $nobyda.done();
 })
 
@@ -528,10 +637,11 @@ function get_since_id(params, headers){
 function get_topics(params, headers1,maxRetries = 3) {
     return new Promise(async (resolve, reject) => {
         const attemptFetch = async (retryCount = 0) => {
-          const baseDelay = 10000;// 基础延迟时间为5秒
+          const baseDelay = 10000; // 普通错误重试基础延迟
+          const rateLimitDelay = 15000; // 被限流(418)时的重试基础延迟
 
             try {
-                
+
                 var URL = {
                     url: API_URL + '?' + params,
                     headers: headers1
@@ -548,11 +658,29 @@ function get_topics(params, headers1,maxRetries = 3) {
                 });
 
                 const {response: res, data} = response;
+                if (res.statusCode === 418) {
+                    const e = new Error('HTTP错误: 418(请求过于频繁)');
+                    e.isRateLimited = true;
+                    throw e;
+                }
                 if (res.statusCode !== 200) {
                     throw new Error(`HTTP错误: ${res.statusCode}`);
                 }
 
                 const datas = JSON.parse(data);
+                if (!datas['cardlistInfo'] || !datas['cards']) {
+                    const errno = datas['errno'];
+                    const errmsg = datas['errmsg'] || '';
+                    // Cookie失效/需重新登录: 重试无意义, 直接返回失败
+                    if (errno == -100 || /重新登录|登录保护|修改过密码/.test(errmsg)) {
+                        console.error(`接口鉴权失败(errno:${errno}): ${errmsg}`);
+                        resolve({'msg': '获取失败', 'topic': [], 'since_id': '', 'errmsg': errmsg, 'fatal': true});
+                        return;
+                    }
+                    const e = new Error(`接口返回异常(errno:${errno}): ${errmsg}`);
+                    if (/频繁|稍后|限制|封/.test(errmsg)) e.isRateLimited = true;
+                    throw e;
+                }
                 const cards = datas['cards'];
                 const since_id1 = datas['cardlistInfo']['since_id'];
                 const topics = [];
@@ -589,14 +717,15 @@ function get_topics(params, headers1,maxRetries = 3) {
                 resolve({'msg':'获取成功','topic':topics,'since_id':since_id1});
 
             } catch (error) {
-                console.error('请求或解析出错:', error);
+                console.error('请求或解析出错:', error.message || error);
                 if (retryCount >= maxRetries) {
                     console.log(`已达到最大重试次数${maxRetries}次，停止重试`);
                     resolve({'msg': '获取失败', 'topic': [], 'since_id': ''});
                     return;
                 }
-                
-                const delay = baseDelay * Math.pow(2, retryCount);
+
+                const base = error.isRateLimited ? rateLimitDelay : baseDelay;
+                const delay = base * Math.pow(2, retryCount);
                 console.log(`第${retryCount + 1}次重试，等待${delay}ms`);
                 await new Promise(resolve => setTimeout(resolve, delay));
                 return await attemptFetch(retryCount + 1);
@@ -873,6 +1002,42 @@ function nobyda() {
       return (null)
     }
   })()
+  let barkQueue = []
+  // Bark 推送: 开启 barkEnabled 且配置了 barkKey 后, 所有环境(含 Node)都会额外发送 Bark 通知
+  // barkServer 填服务端地址即可(如 https://api.day.app 或自建 https://bark.example.com), 不要带 /push
+  const barkPush = (title, subtitle, message) => {
+    if (!barkEnabled || !barkKey) return
+    const server = String(barkServer || 'https://api.day.app').replace(/\/+$/, '')
+    const payload = {
+      device_key: barkKey,
+      title: subtitle ? `${title} ${subtitle}` : String(title || ''),
+      body: String(message || title || ''),
+      group: '微博超话签到'
+    }
+    const task = new Promise(resolve => {
+      post({
+        url: server + '/push',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify(payload),
+        timeout: 10000
+      }, (error, response, body) => {
+        if (error) {
+          log('Bark 推送失败: ' + (error.message || error))
+        } else if (response && response.statusCode !== 200) {
+          log('Bark 推送失败: HTTP ' + response.statusCode + ' ' + String(body || '').slice(0, 200))
+        } else if (body && String(body).indexOf('"code":200') === -1) {
+          log('Bark 推送异常: ' + String(body).slice(0, 200))
+        }
+        resolve()
+      })
+    })
+    barkQueue.push(task)
+  }
+  // 等待 Bark 推送完成(最多10秒), 避免 $done() 提前结束导致推送丢失
+  const waitBark = () => Promise.race([
+    Promise.all(barkQueue),
+    new Promise(resolve => setTimeout(resolve, 10000))
+  ])
   const notify = (title, subtitle, message) => {
     if (isQuanX) $notify(title, subtitle, message)
     if (isSurge) $notification.post(title, subtitle, message)
@@ -881,6 +1046,7 @@ function nobyda() {
       title: title,
       body: subtitle ? subtitle + "\n" + message : message
     })
+    barkPush(title, subtitle, message)
   }
   const write = (value, key) => {
     if (isQuanX) return $prefs.setValueForKey(value, key)
@@ -1018,6 +1184,7 @@ function nobyda() {
     times,
       wait,
       sleep,
+    waitBark,
     done
   }
 };
