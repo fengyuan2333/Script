@@ -38,6 +38,9 @@ alip_cookie=switch,true,tag=6-捕获阿里网盘Cookie
 wb_cron1=input,"0 9 * * *",tag=7-微博超话签到定时参数
 wb_qd=switch,true,tag=7-开启微博超话自动签到（填写定时参数）
 wb_cookie=switch,true,tag=7-捕获微博超话Cookie
+wb_bark=switch,false,tag=7-开启微博超话Bark通知
+wb_bark_key=input,"",tag=7-Bark推送Key
+wb_bark_server=input,"",tag=7-Bark推送服务端(留空用官方)
 
 sanjiang_cron1=input,"0 9 * * *",tag=8-三江签到定时参数
 sanjiang_qd=switch,true,tag=8-开启三江自动签到（填写定时参数）
@@ -72,7 +75,8 @@ cron {alip_cron1} script-path=https://raw.githubusercontent.com/zqzess/rule_for_
 http-request ^https:\/\/(auth|aliyundrive)\.alipan\.com\/v2\/account\/token script-path=https://raw.githubusercontent.com/zqzess/rule_for_quantumultX/master/js/Mine/aDriveCheckIn/aDriveCheckIn.js, timeout=10, enabled=true, tag=6-捕获阿里网盘token,enable={alip_cookie}
 
 #微博超话签到
-cron {wb_cron1} script-path=https://raw.githubusercontent.com/fengyuan2333/Script/refs/heads/main/weibo_sign/weibo_sign.js, tag=7-微博超话签到,enable={wb_qd}
+# 使用优化版 weibo_sign2.js 时, 请将下面两条 script-path 改为 weibo_sign2.js 的地址
+cron {wb_cron1} script-path=https://raw.githubusercontent.com/fengyuan2333/Script/refs/heads/main/weibo_sign/weibo_sign.js, tag=7-微博超话签到,enable={wb_qd},argument={wb_bark,wb_bark_key,wb_bark_server}
 http-request ^https?://m?api\.weibo\.c(n|om)\/2\/(cardlist) script-path=https://raw.githubusercontent.com/fengyuan2333/Script/refs/heads/main/weibo_sign/weibo_sign.js, timeout=2000, enabled=true, tag=7-捕获微博超话Cookie,enable={wb_cookie}
 
 #三江签到
