@@ -202,6 +202,13 @@ function applyBarkConfig() {
       return;
     }
   }
+  if (Array.isArray(arg)) {
+    // 兼容参数以数组形式传入的情况(按声明顺序: 开关, Key, 服务端)
+    assignBarkParam('wb_bark', arg[0]);
+    assignBarkParam('wb_bark_key', arg[1]);
+    assignBarkParam('wb_bark_server', arg[2]);
+    return;
+  }
   if (arg && typeof arg === 'object') {
     Object.keys(arg).forEach(function (key) {
       assignBarkParam(key, arg[key]);
@@ -290,7 +297,7 @@ var $nobyda = nobyda();
     barkKey = barkKey || process.env.BARK_PUSH;
     barkServer = barkServer || process.env.BARK_SERVER;
   }
-  console.log('Bark 通知: ' + (barkEnabled ? '已开启' : '已关闭') + ', Bark Key: ' + (barkKey ? '已配置' : '未配置'));
+  console.log('Bark 通知: ' + (barkEnabled ? '已开启' : '已关闭') + ', Bark Key: ' + (barkKey ? '已配置' : '未配置') + ', 插件参数: ' + (typeof $argument === 'undefined' || $argument === null ? '未传入' : (Array.isArray($argument) ? '数组' : typeof $argument)));
 
 
 
